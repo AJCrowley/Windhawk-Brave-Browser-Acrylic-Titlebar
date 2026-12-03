@@ -1,7 +1,7 @@
 // ==WindhawkMod==
 // @id              brave-acrylic-titlebar
 // @name            Brave Acrylic Titlebar
-// @description     Show the Windows Acrylic backdrop behind Chrome's tab strip and toolbar
+// @description     Show the Windows Acrylic backdrop behind Brave Browser's tab strip and toolbar
 // @version         1.0.0
 // @author          AJCrowley
 // @github          https://github.com/AJCrowley
