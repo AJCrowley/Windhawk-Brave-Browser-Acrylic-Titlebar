@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              brave-acrylic-titlebar
 // @name            Brave Acrylic Titlebar
-// @description     Show the Windows Acrylic backdrop behind Brave Browser's tab strip and toolbar
-// @version         1.0.0
+// @description     Show the Windows Acrylic backdrop behind Chrome's tab strip and toolbar
+// @version         1.0.1
 // @author          AJCrowley
 // @github          https://github.com/AJCrowley
 // @homepage        https://8pi.ca
@@ -311,6 +311,22 @@ ColorOverride g_colorOverrides[] = {
     {"kColorNewTabButtonCRBackgroundFrameInactive", ColorMode::kScaleAlpha, 0, -1},
     {"kColorTabSearchButtonBackground", ColorMode::kScaleAlpha, 0, -1},
     {"kColorAvatarButtonHighlightIncognito", ColorMode::kHighlight, 0x24, -1},
+    // Tab group chips (the named button that collapses a group) are filled with
+    // the group's color. Keep the hue and let the backdrop show through, a bit
+    // more opaque than the active tab so the group color stays readable.
+#define BRAVE_TAB_GROUP_COLOR(color)                                                      \
+    {"kColorTabGroupTabStripFrameActive" color, ColorMode::kScaleAlpha, 0xB0, -1},        \
+    {"kColorTabGroupTabStripFrameInactive" color, ColorMode::kScaleAlpha, 0x90, -1}
+    BRAVE_TAB_GROUP_COLOR("Grey"),
+    BRAVE_TAB_GROUP_COLOR("Blue"),
+    BRAVE_TAB_GROUP_COLOR("Red"),
+    BRAVE_TAB_GROUP_COLOR("Yellow"),
+    BRAVE_TAB_GROUP_COLOR("Green"),
+    BRAVE_TAB_GROUP_COLOR("Pink"),
+    BRAVE_TAB_GROUP_COLOR("Purple"),
+    BRAVE_TAB_GROUP_COLOR("Cyan"),
+    BRAVE_TAB_GROUP_COLOR("Orange"),
+#undef BRAVE_TAB_GROUP_COLOR
 };
 constexpr unsigned kLightColorAlpha = 0xCC;
 int g_colorMin = 0;
@@ -862,8 +878,230 @@ struct {
     ULONGLONG deadline;
     bool finished;
     bool succeeded;
+    bool colorsResolved;
     void* address[kSlotCount];
 } g_lookup{};
+
+// ---------------------------------------------------------------------------
+// Color ids from the PDB
+//
+// Brave's chrome.dll has no color name table, so ChromeColorIdName() gives
+// nothing to read. The PDB does record every ColorId enumerator with its value
+// (S_CONSTANT / LF_ENUMERATE records: [value][name\0]), so the ids are read
+// from the PDB Windhawk already downloaded. The result is cached per build.
+
+void ClearColorIds() {
+    for (ColorOverride& color : g_colorOverrides) {
+        color.id = -1;
+    }
+}
+
+void FinishColorIds(bool& any) {
+    int minId = INT_MAX;
+    int maxId = INT_MIN;
+    for (const ColorOverride& color : g_colorOverrides) {
+        if (color.id >= 0) {
+            minId = std::min(minId, color.id);
+            maxId = std::max(maxId, color.id);
+        }
+    }
+    any = minId <= maxId;
+    if (any) {
+        g_colorMin = minId;
+        g_colorMax = maxId;
+    }
+}
+
+// Builds Windhawk's symbol cache folder name and the PDB path for a module.
+bool GetPdbInfo(HMODULE module, wchar_t* key, size_t keyCount, wchar_t* path,
+                size_t pathCount) {
+    const auto* base = reinterpret_cast<const unsigned char*>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    const IMAGE_DATA_DIRECTORY& dir =
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+    if (!dir.VirtualAddress || dir.Size < sizeof(IMAGE_DEBUG_DIRECTORY)) {
+        return false;
+    }
+    const auto* entries = reinterpret_cast<const IMAGE_DEBUG_DIRECTORY*>(base + dir.VirtualAddress);
+    for (size_t i = 0; i < dir.Size / sizeof(IMAGE_DEBUG_DIRECTORY); ++i) {
+        if (entries[i].Type != IMAGE_DEBUG_TYPE_CODEVIEW || entries[i].SizeOfData < 25) {
+            continue;
+        }
+        const unsigned char* data = base + entries[i].AddressOfRawData;
+        if (std::memcmp(data, "RSDS", 4) != 0) {
+            continue;
+        }
+        GUID guid;
+        DWORD age;
+        std::memcpy(&guid, data + 4, sizeof(guid));
+        std::memcpy(&age, data + 20, sizeof(age));
+        const char* pdbPath = reinterpret_cast<const char*>(data + 24);
+        const char* name = std::strrchr(pdbPath, '\\');
+        name = name ? name + 1 : pdbPath;
+        if (!*name || std::strlen(name) > 64) {
+            return false;
+        }
+        wchar_t wideName[80]{};
+        for (size_t n = 0; name[n]; ++n) {
+            wideName[n] = static_cast<unsigned char>(name[n]);
+        }
+        swprintf(key, keyCount, L"%08X%04X%04X%02X%02X%02X%02X%02X%02X%02X%02X%X",
+                 guid.Data1, guid.Data2, guid.Data3, guid.Data4[0], guid.Data4[1],
+                 guid.Data4[2], guid.Data4[3], guid.Data4[4], guid.Data4[5], guid.Data4[6],
+                 guid.Data4[7], age);
+        wchar_t programData[MAX_PATH]{};
+        if (!GetEnvironmentVariableW(L"ProgramData", programData, ARRAYSIZE(programData))) {
+            return false;
+        }
+        swprintf(path, pathCount, L"%ls\\Windhawk\\Engine\\Symbols\\%ls\\%ls\\%ls", programData,
+                 wideName, key, wideName);
+        return true;
+    }
+    return false;
+}
+
+// Scans the start of the PDB for the override names. The ColorId enumerators
+// are stored early in the file, so this normally reads a few hundred MB.
+bool ScanPdbForColorIds(const wchar_t* path) {
+    const HANDLE file = CreateFileW(path, GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER fileSize{};
+    HANDLE mapping = GetFileSizeEx(file, &fileSize)
+                         ? CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr)
+                         : nullptr;
+    if (!mapping) {
+        CloseHandle(file);
+        return false;
+    }
+    constexpr ULONGLONG kChunk = 64ull << 20;  // A multiple of the allocation granularity.
+    constexpr ULONGLONG kOverlap = 512;
+    constexpr ULONGLONG kMaxScan = 1536ull << 20;
+    const ULONGLONG limit = std::min<ULONGLONG>(fileSize.QuadPart, kMaxScan);
+    const size_t total = ARRAYSIZE(g_colorOverrides);
+    size_t found = 0;
+    const auto rd16 = [](const unsigned char* q) { return static_cast<unsigned>(q[0] | (q[1] << 8)); };
+
+    for (ULONGLONG offset = 0; offset < limit && found < total &&
+                               !g_captionStopping.load(std::memory_order_acquire);
+         offset += kChunk) {
+        const ULONGLONG length = std::min<ULONGLONG>(kChunk + kOverlap, fileSize.QuadPart - offset);
+        const auto* view = static_cast<const unsigned char*>(
+            MapViewOfFile(mapping, FILE_MAP_READ, static_cast<DWORD>(offset >> 32),
+                          static_cast<DWORD>(offset), static_cast<SIZE_T>(length)));
+        if (!view) {
+            break;
+        }
+        const unsigned char* end = view + length;
+        {
+            for (const unsigned char* p = view; p + 8 < end;) {
+                p = static_cast<const unsigned char*>(std::memchr(p, 'k', end - p - 8));
+                if (!p) {
+                    break;
+                }
+                if (std::memcmp(p, "kColor", 6) != 0) {
+                    ++p;
+                    continue;
+                }
+                for (ColorOverride& color : g_colorOverrides) {
+                    const size_t n = std::strlen(color.name);
+                    if (color.id >= 0 || p + n + 1 > end ||
+                        std::memcmp(p, color.name, n + 1) != 0) {
+                        continue;
+                    }
+                    // Value leaf before the name: inline u16, LF_USHORT or LF_LONG.
+                    size_t leaf = 0;
+                    int value = -1;
+                    if (p - view >= 12) {
+                        if (rd16(p - 4) == 0x8002) {
+                            leaf = 4;
+                            value = static_cast<int>(rd16(p - 2));
+                        } else if (rd16(p - 6) == 0x8003) {
+                            leaf = 6;
+                            std::memcpy(&value, p - 4, sizeof(value));
+                        } else if (rd16(p - 2) < 0x8000) {
+                            leaf = 2;
+                            value = static_cast<int>(rd16(p - 2));
+                        }
+                        // S_CONSTANT: [0x1107][type:4][value]; LF_ENUMERATE:
+                        // [0x1502][attr:2][value].
+                        if (value < 0 ||
+                            (rd16(p - (leaf + 6)) != 0x1107 && rd16(p - (leaf + 4)) != 0x1502)) {
+                            value = -1;
+                        }
+                    }
+                    if (value >= 0) {
+                        color.id = value;
+                        ++found;
+                    }
+                }
+                p += 6;
+            }
+        }
+        UnmapViewOfFile(view);
+    }
+    CloseHandle(mapping);
+    CloseHandle(file);
+    return found > 0;
+}
+
+bool ResolveColorIdsFromPdb(HMODULE module) {
+    wchar_t key[64]{};
+    wchar_t path[MAX_PATH * 2]{};
+    if (!GetPdbInfo(module, key, ARRAYSIZE(key), path, ARRAYSIZE(path))) {
+        return false;
+    }
+    const size_t total = ARRAYSIZE(g_colorOverrides);
+    // Cache: "<key>|id,id,..." in the same order as g_colorOverrides.
+    wchar_t cached[512]{};
+    const size_t keyLength = wcslen(key);
+    if (Wh_GetStringValue(L"colorIds", cached, ARRAYSIZE(cached)) &&
+        !wcsncmp(cached, key, keyLength) && cached[keyLength] == L'|') {
+        const wchar_t* cursor = cached + keyLength + 1;
+        int ids[ARRAYSIZE(g_colorOverrides)];
+        size_t index = 0;
+        for (; index < total; ++index) {
+            wchar_t* next = nullptr;
+            const long value = wcstol(cursor, &next, 10);
+            if (next == cursor) {
+                break;
+            }
+            ids[index] = static_cast<int>(value);
+            cursor = (*next == L',') ? next + 1 : next;
+        }
+        if (index == total) {
+            for (size_t i = 0; i < total; ++i) {
+                g_colorOverrides[i].id = ids[i];
+            }
+            bool any = false;
+            FinishColorIds(any);
+            if (any) {
+                return true;
+            }
+        }
+        ClearColorIds();
+    }
+    Wh_Log(L"Reading color ids from the PDB (first run for this Brave version)");
+    ClearColorIds();
+    if (!ScanPdbForColorIds(path)) {
+        ClearColorIds();
+        return false;
+    }
+    wchar_t store[512]{};
+    int length = swprintf(store, ARRAYSIZE(store), L"%ls|", key);
+    for (size_t i = 0; i < total && length > 0; ++i) {
+        length += swprintf(store + length, ARRAYSIZE(store) - length, i ? L",%d" : L"%d",
+                           g_colorOverrides[i].id);
+    }
+    Wh_SetStringValue(L"colorIds", store);
+    bool any = false;
+    FinishColorIds(any);
+    return any;
+}
 
 bool ResolveAddresses(HMODULE module, void** result) {
     void* address[kSlotCount]{};
@@ -962,6 +1200,14 @@ DWORD WINAPI LookupWorker(void*) {
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                            reinterpret_cast<LPCWSTR>(module), &pinned) &&
         ResolveAddresses(module, address);
+    // Chrome has a color name table to read ids from; Brave doesn't, so its ids
+    // come from the PDB.
+    bool colorsResolved = false;
+    if (succeeded && address[kGetColor]) {
+        colorsResolved = (address[kChromeColorIdName] &&
+                          ResolveColorIds(module, address[kChromeColorIdName])) ||
+                         ResolveColorIdsFromPdb(module);
+    }
     if (pinned) {
         FreeLibrary(pinned);
     }
@@ -969,6 +1215,7 @@ DWORD WINAPI LookupWorker(void*) {
     AcquireSRWLockExclusive(&g_lock);
     std::memcpy(g_lookup.address, address, sizeof(address));
     g_lookup.succeeded = succeeded;
+    g_lookup.colorsResolved = colorsResolved;
     g_lookup.finished = true;
     const bool late = GetTickCount64() >= g_lookup.deadline;
     WakeAllConditionVariable(&g_lookupChanged);
@@ -1022,8 +1269,8 @@ bool InstallChromeHooks() {
         g_isIncognitoProfile =
             reinterpret_cast<IsIncognitoProfile_t>(address[kIsIncognitoProfile]);
     }
-    if (address[kGetColor] && address[kChromeColorIdName]) {
-        if (ResolveColorIds(g_lookup.module, address[kChromeColorIdName]) &&
+    if (address[kGetColor]) {
+        if (g_lookup.colorsResolved &&
             WindhawkUtils::SetFunctionHook(reinterpret_cast<GetColor_t>(address[kGetColor]),
                                            GetColor_Hook, &g_origGetColor)) {
             g_colorsReady.store(true, std::memory_order_release);
