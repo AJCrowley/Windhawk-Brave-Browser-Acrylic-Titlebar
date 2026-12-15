@@ -127,8 +127,8 @@ Restart Chrome to apply.
 
 ## Good to know
 
-- When a Chrome window isn't focused, Windows shows the backdrop as a plain
-  color. It returns when you click the window.
+- When a window isn't focused, Windows would show the backdrop as a plain
+  color, so the mod shows the same darker acrylic as incognito windows instead.
 - The tint follows the Windows light or dark mode.
 - If you use a Chrome theme with a background image, the image isn't shown
   behind the tab strip; the Windows effect is shown there instead.
@@ -293,6 +293,8 @@ thread_local unsigned t_tabPaintDepth = 0;
 // highlight (a light color is scaled like kScaleAlpha). Tab text colors come
 // from their own ids, so their contrast doesn't depend on these.
 enum class ColorMode { kScaleAlpha, kHighlight };
+// Brave has colors with negative ids, so -1 can't mean "not found".
+constexpr int kNoColorId = INT_MIN;
 struct ColorOverride {
     const char* name;
     ColorMode mode;
@@ -300,23 +302,23 @@ struct ColorOverride {
     int id;
 };
 ColorOverride g_colorOverrides[] = {
-    {"kColorLocationBarBackground", ColorMode::kScaleAlpha, 0x80, -1},
-    {"kColorLocationBarBackgroundHovered", ColorMode::kScaleAlpha, 0xA0, -1},
-    {"kColorTabBackgroundActiveFrameActive", ColorMode::kHighlight, 0x29, -1},
-    {"kColorTabBackgroundActiveFrameInactive", ColorMode::kHighlight, 0x1C, -1},
+    {"kColorLocationBarBackground", ColorMode::kScaleAlpha, 0x80, kNoColorId},
+    {"kColorLocationBarBackgroundHovered", ColorMode::kScaleAlpha, 0xA0, kNoColorId},
+    {"kColorTabBackgroundActiveFrameActive", ColorMode::kHighlight, 0x29, kNoColorId},
+    {"kColorTabBackgroundActiveFrameInactive", ColorMode::kHighlight, 0x1C, kNoColorId},
     // Hover feedback stays: it is drawn by the button's ink drop.
-    {"kColorNewTabButtonBackgroundFrameActive", ColorMode::kScaleAlpha, 0, -1},
-    {"kColorNewTabButtonBackgroundFrameInactive", ColorMode::kScaleAlpha, 0, -1},
-    {"kColorNewTabButtonCRBackgroundFrameActive", ColorMode::kScaleAlpha, 0, -1},
-    {"kColorNewTabButtonCRBackgroundFrameInactive", ColorMode::kScaleAlpha, 0, -1},
-    {"kColorTabSearchButtonBackground", ColorMode::kScaleAlpha, 0, -1},
-    {"kColorAvatarButtonHighlightIncognito", ColorMode::kHighlight, 0x24, -1},
+    {"kColorNewTabButtonBackgroundFrameActive", ColorMode::kScaleAlpha, 0, kNoColorId},
+    {"kColorNewTabButtonBackgroundFrameInactive", ColorMode::kScaleAlpha, 0, kNoColorId},
+    {"kColorNewTabButtonCRBackgroundFrameActive", ColorMode::kScaleAlpha, 0, kNoColorId},
+    {"kColorNewTabButtonCRBackgroundFrameInactive", ColorMode::kScaleAlpha, 0, kNoColorId},
+    {"kColorTabSearchButtonBackground", ColorMode::kScaleAlpha, 0, kNoColorId},
+    {"kColorAvatarButtonHighlightIncognito", ColorMode::kHighlight, 0x24, kNoColorId},
     // Tab group chips (the named button that collapses a group) are filled with
     // the group's color. Keep the hue and let the backdrop show through, a bit
     // more opaque than the active tab so the group color stays readable.
 #define BRAVE_TAB_GROUP_COLOR(color)                                                      \
-    {"kColorTabGroupTabStripFrameActive" color, ColorMode::kScaleAlpha, 0xB0, -1},        \
-    {"kColorTabGroupTabStripFrameInactive" color, ColorMode::kScaleAlpha, 0x90, -1}
+    {"kColorTabGroupTabStripFrameActive" color, ColorMode::kScaleAlpha, 0x4D, kNoColorId},        \
+    {"kColorTabGroupTabStripFrameInactive" color, ColorMode::kScaleAlpha, 0x40, kNoColorId}
     BRAVE_TAB_GROUP_COLOR("Grey"),
     BRAVE_TAB_GROUP_COLOR("Blue"),
     BRAVE_TAB_GROUP_COLOR("Red"),
@@ -369,8 +371,10 @@ constexpr wchar_t kBrowserFrameProperty[] = L"Windhawk.BraveAcrylicTitlebar.Fram
 // Set on incognito browser windows when their frame paints, so views painted
 // later (the toolbar) can repaint the tint after clearing their background.
 constexpr wchar_t kIncognitoProperty[] = L"Windhawk.BraveAcrylicTitlebar.Incognito";
+constexpr wchar_t kInactiveProperty[] = L"Windhawk.BraveAcrylicTitlebar.InactiveAccent";
 LONG_PTR RealStyle(HWND window);
 void QueueNativeCaption();
+void SetInactiveAcrylic(HWND window, bool inactive);
 
 bool IsBrowserFrameWindow(HWND window) {
     return window && GetPropW(window, kBrowserFrameProperty) != nullptr;
@@ -423,6 +427,8 @@ void FrameOnPaint_Hook(void* view, void* canvas) {
         if (!IsBrowserFrameWindow(window)) {
             MarkBrowserFrame(window);
         }
+        // The frame repaints whenever the window gains or loses activation.
+        SetInactiveAcrylic(window, GetForegroundWindow() != window);
         if (incognito) {
             SetPropW(window, kIncognitoProperty, reinterpret_cast<HANDLE>(1));
         } else if (GetPropW(window, kIncognitoProperty)) {
@@ -435,6 +441,49 @@ void FrameOnPaint_Hook(void* view, void* canvas) {
         g_incognitoTint.load(std::memory_order_relaxed)) {
         g_drawColor(canvas, kIncognitoTint, kSkBlendModeSrcOver);
     }
+}
+
+// Windows replaces the system backdrop with a plain color while a window is
+// inactive. While inactive, draw the same dark tint with the legacy acrylic
+// accent instead, which keeps blurring.
+struct AccentPolicy {
+    int state;
+    int flags;
+    unsigned int gradientColor;  // ABGR
+    int animationId;
+};
+struct CompositionAttribData {
+    int attribute;
+    void* data;
+    ULONG size;
+};
+constexpr int kWcaAccentPolicy = 19;
+constexpr int kAccentDisabled = 0;
+constexpr int kAccentAcrylic = 4;
+
+void SetInactiveAcrylic(HWND window, bool inactive) {
+    using SetWca_t = BOOL(WINAPI*)(HWND, CompositionAttribData*);
+    static const auto setWca = reinterpret_cast<SetWca_t>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute"));
+    if (!setWca) {
+        return;
+    }
+    const bool already = GetPropW(window, kInactiveProperty) != nullptr;
+    if (inactive == already) {
+        return;
+    }
+    if (inactive) {
+        SetPropW(window, kInactiveProperty, reinterpret_cast<HANDLE>(1));
+    } else {
+        RemovePropW(window, kInactiveProperty);
+    }
+    // kIncognitoTint is ARGB; the accent wants ABGR.
+    const unsigned int abgr = (kIncognitoTint & 0xFF00FF00) |
+                              ((kIncognitoTint & 0xFF) << 16) |
+                              ((kIncognitoTint >> 16) & 0xFF);
+    AccentPolicy policy{inactive ? kAccentAcrylic : kAccentDisabled, 0, abgr, 0};
+    CompositionAttribData data{kWcaAccentPolicy, &policy, sizeof(policy)};
+    setWca(window, &data);
 }
 
 enum class ViewRole { kOther, kToolbarRow, kOmniboxText, kOmniboxIcon, kToolbarDivider };
@@ -614,7 +663,7 @@ bool ResolveColorIds(HMODULE module, const void* nameFunction) {
     int minId = INT_MAX;
     int maxId = INT_MIN;
     for (const ColorOverride& color : g_colorOverrides) {
-        if (color.id >= 0) {
+        if (color.id != kNoColorId) {
             minId = std::min(minId, color.id);
             maxId = std::max(maxId, color.id);
         }
@@ -842,6 +891,8 @@ BOOL CALLBACK ForgetBrowserFrame(HWND window, LPARAM) {
     if (process == GetCurrentProcessId()) {
         RemovePropW(window, kBrowserFrameProperty);
         RemovePropW(window, kIncognitoProperty);
+        SetInactiveAcrylic(window, false);
+        RemovePropW(window, kInactiveProperty);
     }
     return TRUE;
 }
@@ -892,7 +943,7 @@ struct {
 
 void ClearColorIds() {
     for (ColorOverride& color : g_colorOverrides) {
-        color.id = -1;
+        color.id = kNoColorId;
     }
 }
 
@@ -900,12 +951,17 @@ void FinishColorIds(bool& any) {
     int minId = INT_MAX;
     int maxId = INT_MIN;
     for (const ColorOverride& color : g_colorOverrides) {
-        if (color.id >= 0) {
+        if (color.id != kNoColorId) {
             minId = std::min(minId, color.id);
             maxId = std::max(maxId, color.id);
         }
     }
     any = minId <= maxId;
+    for (const ColorOverride& color : g_colorOverrides) {
+        if (color.id == kNoColorId) {
+            Wh_Log(L"Color id not found: %S", color.name);
+        }
+    }
     if (any) {
         g_colorMin = minId;
         g_colorMax = maxId;
@@ -1009,32 +1065,41 @@ bool ScanPdbForColorIds(const wchar_t* path) {
                 }
                 for (ColorOverride& color : g_colorOverrides) {
                     const size_t n = std::strlen(color.name);
-                    if (color.id >= 0 || p + n + 1 > end ||
+                    if (color.id != kNoColorId || p + n + 1 > end ||
                         std::memcmp(p, color.name, n + 1) != 0) {
                         continue;
                     }
-                    // Value leaf before the name: inline u16, LF_USHORT or LF_LONG.
+                    // Value leaf before the name: inline u16, LF_SHORT (negative
+                    // ids), LF_USHORT or LF_LONG.
                     size_t leaf = 0;
-                    int value = -1;
+                    int value = 0;
+                    bool ok = false;
                     if (p - view >= 12) {
                         if (rd16(p - 4) == 0x8002) {
                             leaf = 4;
                             value = static_cast<int>(rd16(p - 2));
+                            ok = true;
+                        } else if (rd16(p - 4) == 0x8001) {
+                            leaf = 4;
+                            value = static_cast<int16_t>(rd16(p - 2));
+                            ok = true;
                         } else if (rd16(p - 6) == 0x8003) {
                             leaf = 6;
                             std::memcpy(&value, p - 4, sizeof(value));
+                            ok = true;
                         } else if (rd16(p - 2) < 0x8000) {
                             leaf = 2;
                             value = static_cast<int>(rd16(p - 2));
+                            ok = true;
                         }
                         // S_CONSTANT: [0x1107][type:4][value]; LF_ENUMERATE:
                         // [0x1502][attr:2][value].
-                        if (value < 0 ||
-                            (rd16(p - (leaf + 6)) != 0x1107 && rd16(p - (leaf + 4)) != 0x1502)) {
-                            value = -1;
+                        if (ok && rd16(p - (leaf + 6)) != 0x1107 &&
+                            rd16(p - (leaf + 4)) != 0x1502) {
+                            ok = false;
                         }
                     }
-                    if (value >= 0) {
+                    if (ok) {
                         color.id = value;
                         ++found;
                     }
@@ -1059,7 +1124,7 @@ bool ResolveColorIdsFromPdb(HMODULE module) {
     // Cache: "<key>|id,id,..." in the same order as g_colorOverrides.
     wchar_t cached[512]{};
     const size_t keyLength = wcslen(key);
-    if (Wh_GetStringValue(L"colorIds", cached, ARRAYSIZE(cached)) &&
+    if (Wh_GetStringValue(L"colorIds3", cached, ARRAYSIZE(cached)) &&
         !wcsncmp(cached, key, keyLength) && cached[keyLength] == L'|') {
         const wchar_t* cursor = cached + keyLength + 1;
         int ids[ARRAYSIZE(g_colorOverrides)];
@@ -1097,7 +1162,7 @@ bool ResolveColorIdsFromPdb(HMODULE module) {
         length += swprintf(store + length, ARRAYSIZE(store) - length, i ? L",%d" : L"%d",
                            g_colorOverrides[i].id);
     }
-    Wh_SetStringValue(L"colorIds", store);
+    Wh_SetStringValue(L"colorIds3", store);
     bool any = false;
     FinishColorIds(any);
     return any;
