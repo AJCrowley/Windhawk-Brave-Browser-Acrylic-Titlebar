@@ -3,3 +3,5 @@
 Refactored from Chrome Acrylic Titlebar by [shiinamachi](https://github.com/shiinamachi) - https://windhawk.net/mods/chrome-acrylic-titlebar
 
 Once compiled and enabled, first browser launch will download Chrome debug symbols (~5GB). You should get a WindHawk dialog pop up and tell you that it's downloading and when it's done. Once it's done, close your browser and re-open for the effect to apply.
+
+If you have appreciated this, or any of the free software that I have written and continue to write, please consider [buying me a coffee](https://buymeacoffee.com/ajcrowley)☕. It's never expected, and always appreciated.
