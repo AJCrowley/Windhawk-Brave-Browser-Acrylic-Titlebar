@@ -20,11 +20,7 @@ Lets the Windows 11 Acrylic effect show through the top of Brave Browser.
 The tab strip and the toolbar become see-through and blurred, like the rest of
 a Windows 11 style desktop, while web pages stay exactly as they are.
 
-![Chrome with Chrome Acrylic Titlebar](https://raw.githubusercontent.com/shiinamachi/wh-chrome-acrylic-titlebar/refs/heads/main/images/chrome-normal.webp)
-
-Incognito windows get a darker tint, so you can still tell them apart:
-
-![An incognito window with Chrome Acrylic Titlebar](https://raw.githubusercontent.com/shiinamachi/wh-chrome-acrylic-titlebar/refs/heads/main/images/chrome-incognito.webp)
+![Brave with Chrome Acrylic Titlebar](https://github.com/user-attachments/assets/86909571-11b7-42a6-99c7-8602b9170157)
 
 ## Requirements
 
@@ -34,29 +30,23 @@ Incognito windows get a darker tint, so you can still tell them apart:
 
 ## Getting started
 
-To find the parts of Chrome it changes, the mod needs Chrome's debug symbols.
+To find the parts of Brave it changes, the mod needs Chrome's debug symbols.
 The first time, Windhawk downloads them from Google's symbol server,
 `chromium-browser-symsrv.commondatastorage.googleapis.com`, which takes a
-while. The request tells the server which Chrome version is installed. You can
+while. The request tells the server which Brave version is installed. You can
 turn this off with the **Download symbols from Google** setting.
 
-1. Enable the mod and start Chrome. Chrome opens normally, without the
-   effect, while the symbols download in the background (about 1.1 GB).
-2. Wait a few minutes for the download to finish.
-3. Fully exit Chrome, including any instance running in the background, and
-   start it again. The effect is now applied.
+1. Enable the mod and start Brave. Brave opens normally while Windhawk downloads
+the symbols in the background.
+2. Once the Windhawk window has gone away, the download has finished. You can 
+restart Brave, and the Acrylic effect will be applied
 
-Later starts apply the effect right away. After each Chrome update, the
-symbols for the new version are downloaded once more, so repeat these steps.
+The symbols may have to be downloaded again when Brave updates.
 
-The symbols take about 6 GB on disk for each Chrome version and are kept in
+The symbols take about 6 GB on disk for each version and are kept in
 Windhawk's Symbols folder (`C:\ProgramData\Windhawk\Engine\Symbols` for a
-regular install). Symbols for old Chrome versions aren't removed
+regular install). Symbols for old versions aren't removed
 automatically; delete their folders to free disk space.
-
-While the symbols for your Chrome version aren't downloaded yet, Chrome may
-take up to 4 extra seconds to start. If you turn the mod off or update it
-during that first download, Windhawk waits until the download finishes.
 
 ## Settings
 
