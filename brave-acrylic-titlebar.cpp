@@ -2,10 +2,10 @@
 // @id              brave-acrylic-titlebar
 // @name            Brave Acrylic Titlebar
 // @description     Show the Windows Acrylic backdrop behind Brave's tab strip and toolbar
-// @version         1.0.1
+// @version         1.0.2
 // @author          AJCrowley
-// @github          https://github.com/AJCrowley
-// @homepage        https://8pi.ca
+// @github          https://github.com/AJCrowley/Windhawk-Brave-Browser-Acrylic-Titlebar/
+// @homepage        https://buymeacoffee.com/ajcrowley
 // @license         MIT
 // @architecture    x86-64
 // @include         brave.exe
@@ -20,7 +20,7 @@ Lets the Windows 11 Acrylic effect show through the top of Brave Browser.
 The tab strip and the toolbar become see-through and blurred, like the rest of
 a Windows 11 style desktop, while web pages stay exactly as they are.
 
-![Brave with Chrome Acrylic Titlebar](https://github.com/user-attachments/assets/86909571-11b7-42a6-99c7-8602b9170157)
+![Brave with Acrylic Titlebar](https://github.com/user-attachments/assets/86909571-11b7-42a6-99c7-8602b9170157)
 
 ## Requirements
 
@@ -45,8 +45,8 @@ The symbols may have to be downloaded again when Brave updates.
 
 The symbols take about 6 GB on disk for each version and are kept in
 Windhawk's Symbols folder (`C:\ProgramData\Windhawk\Engine\Symbols` for a
-regular install). Symbols for old versions aren't removed
-automatically; delete their folders to free disk space.
+regular install). Symbols for old versions are deleted automatically once the
+new ones are ready (see **Delete old symbols**).
 
 ## Settings
 
@@ -107,6 +107,16 @@ Once the tab strip is see-through, Windows' own minimize, maximize and close
 buttons would show up behind Chrome's. This hides them. As a side effect, the
 Alt+Space window menu may not open in Chrome windows.
 
+### Delete old symbols
+
+Default: on
+
+Once the symbols for the Brave version you have installed are ready, the symbols
+of other versions are deleted to free disk space. Windhawk keeps all symbols
+named `chrome.dll.pdb` in one folder, so this also removes the symbols of any
+other Chromium browser using that name (for example Google Chrome); Windhawk
+downloads them again when they're needed. Turn it off to keep them.
+
 ### Download symbols from Google
 
 Default: on
@@ -157,6 +167,9 @@ bardelyne (MIT).
 - hideNativeCaptionButtons: true
   $name: Hide duplicate Windows caption buttons
   $description: Hide the Windows minimize, maximize and close buttons that would show behind Chrome's own. The Alt+Space window menu may not open in Chrome windows.
+- deleteOldSymbols: true
+  $name: Delete old symbols
+  $description: When symbols for the installed Brave version are ready, delete the symbols of other versions to free disk space (about 6 GB each).
 - downloadSymbols: true
   $name: Download symbols from Google
   $description: Let Windhawk download Chrome's symbols (about 1.1 GB) when they aren't on your PC yet. When off, only symbols downloaded earlier are used. Restart Chrome to apply.
@@ -173,6 +186,7 @@ bardelyne (MIT).
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <cwctype>
 #include <string_view>
 
 #include <windhawk_utils.h>
@@ -251,6 +265,7 @@ std::atomic<bool> g_toolbar{true};
 std::atomic<bool> g_translucentControls{true};
 std::atomic<bool> g_incognitoTint{true};
 std::atomic<bool> g_hideCaptions{true};
+std::atomic<bool> g_deleteOldSymbols{true};
 std::atomic<bool> g_downloadSymbols{true};
 
 // Set once the chrome.dll hooks are applied, before any browser window exists.
@@ -346,6 +361,7 @@ void LoadSettings() {
     g_translucentControls.store(Wh_GetIntSetting(L"translucentControls") != 0);
     g_incognitoTint.store(Wh_GetIntSetting(L"incognitoTint") != 0);
     g_hideCaptions.store(Wh_GetIntSetting(L"hideNativeCaptionButtons") != 0);
+    g_deleteOldSymbols.store(Wh_GetIntSetting(L"deleteOldSymbols") != 0);
     g_downloadSymbols.store(Wh_GetIntSetting(L"downloadSymbols") != 0);
 }
 
@@ -1007,6 +1023,75 @@ bool GetPdbInfo(HMODULE module, wchar_t* key, size_t keyCount, wchar_t* path,
     return false;
 }
 
+// Symbol folders are named <GUID, 32 hex digits><age, 1-2 hex digits>.
+bool IsSymbolFolderName(const wchar_t* name) {
+    const size_t length = wcslen(name);
+    if (length < 33 || length > 34) {
+        return false;
+    }
+    for (size_t i = 0; i < length; ++i) {
+        if (!iswxdigit(name[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Deletes the symbol folders of other versions that sit next to the current
+// one (<Symbols>\<pdb name>\<key>\<pdb name>). Only runs after the current PDB
+// is confirmed to exist, and only touches folders that look like symbol keys.
+void DeleteOldSymbols(HMODULE module) {
+    wchar_t key[64]{};
+    wchar_t path[MAX_PATH * 2]{};
+    if (!GetPdbInfo(module, key, ARRAYSIZE(key), path, ARRAYSIZE(path)) ||
+        GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    // Strip "\<pdb name>" and "\<key>" to get the folder holding all versions.
+    wchar_t root[MAX_PATH * 2]{};
+    wcscpy_s(root, path);
+    for (int i = 0; i < 2; ++i) {
+        wchar_t* slash = wcsrchr(root, L'\\');
+        if (!slash) {
+            return;
+        }
+        *slash = L'\0';
+    }
+    wchar_t pattern[MAX_PATH * 2]{};
+    swprintf(pattern, ARRAYSIZE(pattern), L"%ls\\*", root);
+    WIN32_FIND_DATAW entry{};
+    const HANDLE find = FindFirstFileExW(pattern, FindExInfoBasic, &entry,
+                                         FindExSearchNameMatch, nullptr, 0);
+    if (find == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    int deleted = 0;
+    do {
+        if (g_captionStopping.load(std::memory_order_acquire)) {
+            break;
+        }
+        if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+            !IsSymbolFolderName(entry.cFileName) || !_wcsicmp(entry.cFileName, key)) {
+            continue;
+        }
+        // SHFileOperation wants a double-null-terminated path.
+        wchar_t from[MAX_PATH * 2 + 2]{};
+        swprintf(from, ARRAYSIZE(from) - 1, L"%ls\\%ls", root, entry.cFileName);
+        SHFILEOPSTRUCTW operation{};
+        operation.wFunc = FO_DELETE;
+        operation.pFrom = from;
+        operation.fFlags = FOF_NO_UI;  // Permanent: the symbols are re-downloadable.
+        if (SHFileOperationW(&operation) == 0 && !operation.fAnyOperationsAborted) {
+            ++deleted;
+        }
+    } while (FindNextFileW(find, &entry));
+    FindClose(find);
+    if (deleted) {
+        Wh_Log(L"Deleted %d old symbol folder(s)", deleted);
+    }
+}
+
 // Scans the start of the PDB for the override names. The ColorId enumerators
 // are stored early in the file, so this normally reads a few hundred MB.
 bool ScanPdbForColorIds(const wchar_t* path) {
@@ -1262,6 +1347,10 @@ DWORD WINAPI LookupWorker(void*) {
         colorsResolved = (address[kChromeColorIdName] &&
                           ResolveColorIds(module, address[kChromeColorIdName])) ||
                          ResolveColorIdsFromPdb(module);
+    }
+    if (succeeded && g_deleteOldSymbols.load() &&
+        !g_captionStopping.load(std::memory_order_acquire)) {
+        DeleteOldSymbols(module);
     }
     if (pinned) {
         FreeLibrary(pinned);
